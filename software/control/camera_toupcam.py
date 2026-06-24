@@ -359,6 +359,9 @@ class ToupcamCamera(AbstractCamera):
             elif self._get_pixel_size_in_bytes() == 2:
                 raw_image = np.frombuffer(self._internal_read_buffer, dtype="uint16")
             current_raw_image = raw_image.reshape(height, width)
+            # Normalize the 16-bit-container data to the declared pixel format's range
+            # (e.g. MONO12 -> 0..4095) so downstream full-scale assumptions hold.
+            current_raw_image = self._downscale_to_declared_bit_depth(current_raw_image, this_pixel_format)
 
             process_start_ns = time.perf_counter_ns()
             current_frame = CameraFrame(
@@ -893,6 +896,32 @@ class ToupcamCamera(AbstractCamera):
             raise ValueError(f"Unknown combo for pixel size: {frame_and_format=}")
 
         return ToupcamCamera._PIXEL_SIZE_MAPPING[frame_and_format]
+
+    # Nominal full-scale bit depth per declared MONO pixel format. The toupcam SDK only exposes a
+    # binary BITDEPTH option (0 = 8-bit, 1 = high depth), so MONO12/MONO14/MONO16 all request the
+    # same high-depth output, which the SDK scales to the full 16-bit container (saturation = 65535).
+    # We right-shift by (16 - nominal_bits) so a frame's value range matches its declared format.
+    _NOMINAL_BITS_BY_PIXEL_FORMAT = {
+        CameraPixelFormat.MONO8: 8,
+        CameraPixelFormat.MONO12: 12,
+        CameraPixelFormat.MONO14: 14,
+        CameraPixelFormat.MONO16: 16,
+    }
+
+    def _downscale_to_declared_bit_depth(self, image: np.ndarray, pixel_format) -> np.ndarray:
+        """Scale 16-bit-container data down so its range matches the declared MONO pixel format.
+
+        Without this, a frame labeled MONO12 contains values up to 65535 instead of 4095, breaking
+        any consumer that relies on the format's nominal full scale (e.g. hot-pixel thresholds that
+        use max_value_for_pixel_format). MONO8 frames arrive as uint8 and are returned unchanged.
+        """
+        if image.dtype != np.uint16:
+            return image
+        nominal_bits = ToupcamCamera._NOMINAL_BITS_BY_PIXEL_FORMAT.get(pixel_format, 16)
+        shift = 16 - nominal_bits
+        if shift > 0:
+            return np.right_shift(image, shift)
+        return image
 
     def get_black_level(self) -> float:
         if not self._capabilities.has_black_level:
